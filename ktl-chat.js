@@ -47,7 +47,11 @@
   const dmKey = (a, b) => { const [x, y] = [String(a), String(b)].sort(); return `dm:${x}:${y}`; };
   const otherOf = key => { const [, x, y] = key.split(':'); return x === myId() ? y : x; };
   const initials = name => String(name || '?').trim().split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
-  const nameOf = id => chat.users.get(String(id))?.full_name || 'Unknown';
+  // "KTL Recognition": automated monthly points messages (ktl-eotm.js) — not a real account
+  const SYSTEM_ID = '00000000-0000-4000-8000-00000000c0de';
+  const isSystem = id => String(id) === SYSTEM_ID;
+  const nameOf = id => isSystem(id) ? 'KTL Recognition' : (chat.users.get(String(id))?.full_name || 'Unknown');
+  const avatarOf = id => isSystem(id) ? '🏆' : esc(initials(nameOf(id)));
   const viewC = () => { try { return viewCountry(); } catch (e) { return me()?.country || 'UG'; } };
   // People of the country you're viewing, plus admins and managers from both countries
   const canStartWith = u => (u.country || 'UG') === viewC() || ['admin', 'manager'].includes(u.role);
@@ -384,7 +388,7 @@
     if (dmRows.length) {
       html += `<div class="chat-sec">Recent</div>` + dmRows.map(c => {
         const other = otherOf(c.key);
-        return rowHtml({ key: c.key, title: nameOf(other), avatar: esc(initials(nameOf(other))), last: c.last, unread: c.unread });
+        return rowHtml({ key: c.key, title: nameOf(other), avatar: avatarOf(other), last: c.last, unread: c.unread });
       }).join('');
     }
     const people = [...chat.users.values()].filter(u => String(u.id) !== id && !withChat.has(String(u.id))
@@ -404,12 +408,17 @@
   function renderConvShell() {
     const key = chat.current, group = key === ALL;
     const title = group ? 'Everyone' : nameOf(otherOf(key));
-    const sub = group ? `${[...chat.users.values()].filter(u => (u.country || 'UG') === viewC()).length} people` :(chat.users.get(otherOf(key))?.role || '').replace('_', ' ');
+    const sys = !group && isSystem(otherOf(key));
+    const sub = group ? `${[...chat.users.values()].filter(u => (u.country || 'UG') === viewC()).length} people` : sys ? 'Automated messages' : (chat.users.get(otherOf(key))?.role || '').replace('_', ' ');
     document.getElementById('chat-hd').innerHTML = `
       <button class="chat-icon-btn" onclick="chatBack()" aria-label="Back">${ICON_BACK}</button>
-      <div class="chat-av${group ? ' group' : ''}" style="width:34px;height:34px;">${group ? ICON_GROUP : esc(initials(title))}</div>
+      <div class="chat-av${group ? ' group' : ''}" style="width:34px;height:34px;">${group ? ICON_GROUP : avatarOf(otherOf(key))}</div>
       <div class="chat-hd-title">${esc(title)}<div class="chat-hd-sub" style="text-transform:capitalize;">${esc(sub)}</div></div>
       <button class="chat-icon-btn" onclick="chatClose()" aria-label="Close">&times;</button>`;
+    if (sys) {
+      document.getElementById('chat-foot').innerHTML = '<div class="chat-empty" style="padding:12px;">Automated message — replies aren\'t read.</div>';
+      return;
+    }
     document.getElementById('chat-foot').innerHTML = `
       <div id="chat-pending"></div><div id="chat-err"></div>
       <div class="chat-compose">

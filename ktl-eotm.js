@@ -317,6 +317,8 @@
     eotmRenderLoading();
     try {
       await eotmEnsurePreviousMonthComputed();
+      // Send each person their points for last month (once, in the background)
+      eotmSendMonthlyMessages(eotmCountry(), eotmPrevMonthKey(), eotmState.hof).catch(e => console.warn('EOTM messages:', e));
 
       const today = eotmTodayISO();
       const { data: myVote, error: voteErr } = await sb
@@ -462,6 +464,64 @@
     } catch (err) {
       console.warn('eotm-summarize unreachable:', err);
       return null;
+    }
+  }
+
+  // ── Monthly points messages (chat, from "KTL Recognition") ─────────────
+  // When a month's result exists, everyone in that country gets a private chat message with
+  // their vote points and what colleagues said. notified_at is claimed first (only an empty one
+  // can be set), so only one device ever sends a month's messages.
+  const EOTM_SYSTEM_ID = '00000000-0000-4000-8000-00000000c0de';   // "KTL Recognition" (see ktl-chat.js)
+  async function eotmSendMonthlyMessages(country, monthKey, hof) {
+    if (!hof || hof.pending || hof.month_key !== monthKey || hof.notified_at) return;
+    const { data: claimed, error } = await sb.from('eotm_monthly_results')
+      .update({ notified_at: new Date().toISOString() })
+      .eq('month_key', monthKey).eq('country', country).is('notified_at', null).select('month_key');
+    if (error || !claimed || !claimed.length) return;   // not set up yet, or another device already sent
+    try {
+      const { data: people, error: pe } = await sb.from('users').select('id,full_name')
+        .eq('country', country).eq('is_active', true).eq('status', 'approved');
+      if (pe) throw pe;
+      const staff = (people || []).filter(p => !eotmNotVotable(p.full_name));
+      const reasonsOf = {}, votesOf = {};
+      for (let from = 0; ; from += 1000) {
+        const { data: votes, error: ve } = await sb.from('eotm_votes').select('nominee_id,reason,created_at')
+          .eq('month_key', monthKey).in('nominee_id', staff.map(p => p.id))
+          .order('created_at', { ascending: false }).range(from, from + 999);
+        if (ve) throw ve;
+        (votes || []).forEach(v => {
+          votesOf[v.nominee_id] = (votesOf[v.nominee_id] || 0) + 1;
+          const r = (v.reason || '').trim(); if (r) (reasonsOf[v.nominee_id] = reasonsOf[v.nominee_id] || []).push(r);
+        });
+        if (!votes || votes.length < 1000) break;
+      }
+      const label = eotmMonthLabel(monthKey);
+      const rows = staff.map(p => {
+        const v = votesOf[p.id] || 0, pts = v * 10;          // vote points only (department points not shown)
+        const lines = [`🏆 Your Star of the Day points — ${label}`, ''];
+        if (pts > 0) {
+          lines.push(`You earned ${pts} points from ${v} vote${v === 1 ? '' : 's'}.`);
+          const rs = reasonsOf[p.id] || [];
+          if (rs.length) {
+            lines.push('', 'What colleagues said about you:');
+            rs.slice(0, 15).forEach(r => lines.push(`• "${r}"`));
+            if (rs.length > 15) lines.push(`+${rs.length - 15} more`);
+          }
+        } else {
+          lines.push(`You didn't receive any Star of the Day votes in ${label}, so you have 0 points this month. Recognise a teammate every day — they may recognise you too!`);
+        }
+        const [x, y] = [EOTM_SYSTEM_ID, String(p.id)].sort();
+        return { conversation: `dm:${x}:${y}`, sender_id: EOTM_SYSTEM_ID, sender_name: 'KTL Recognition',
+                 recipient_id: p.id, body: lines.join('\n') };
+      });
+      for (let i = 0; i < rows.length; i += 100) {
+        const { error: ie } = await sb.from('chat_messages').insert(rows.slice(i, i + 100));
+        if (ie) throw ie;
+      }
+    } catch (e) {
+      // Nothing (or not everything) went out: release the claim so it's tried again next time
+      await sb.from('eotm_monthly_results').update({ notified_at: null }).eq('month_key', monthKey).eq('country', country);
+      throw e;
     }
   }
 
