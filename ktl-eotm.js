@@ -184,6 +184,10 @@
 .eotm-err{background:#FCEBEB;color:#A32D2D;border:.5px solid #F7C1C1;border-radius:8px;
   padding:8px 11px;font-size:11.5px;margin-top:10px;}
 .eotm-done-title{font-size:16px;font-weight:700;color:var(--txt);margin-bottom:14px;}
+.eotm-makeup{background:#FFF7E6;border:1px solid #F6D7AE;color:#7A4B05;border-radius:12px;padding:12px 14px;font-size:12.5px;line-height:1.5;margin-bottom:14px;}
+.eotm-makeup-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;}
+.eotm-makeup-btn{padding:7px 14px;border-radius:999px;border:1px solid var(--royal);background:var(--royal);color:#fff;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;}
+.eotm-makeup-btn.ghost{background:transparent;color:var(--royal);}
 .eotm-done-card{background:var(--bg2);border-radius:14px;padding:16px;font-size:12.5px;
   color:var(--txt2);line-height:1.55;}
 .eotm-done-card b{color:var(--txt);}
@@ -266,6 +270,8 @@
 
   // ── state ────────────────────────────────────────────────────────────
   const eotmState = {
+    voteFor: 'today',   // 'today' | 'yesterday' (make-up vote)
+    makeup: null,       // { date, monthKey, label, onLeave } when yesterday can still be voted for
     users: [],
     selected: null, // {id, name}
     step: 'loading', // loading | list | reason | done | error
@@ -281,6 +287,7 @@
     const staffKpis = eotmCountry() === 'UG' && !!(window.KPIs && window.KPIs.renderInto && window.KPIs.usesPanel && window.KPIs.usesPanel());
     document.getElementById('eotm-tabs').classList.toggle('hidden', !staffKpis);
     eotmShowTab('star');
+    eotmState.voteFor = 'today';
     await eotmLoadState();
   };
   // Staff: their department's KPIs live in this panel (drawn by ktl-kpis.js)
@@ -300,8 +307,8 @@
   // ── data loading ─────────────────────────────────────────────────────
   // Who is on leave today: approved or pending leave whose dates include today.
   // If this read fails, nobody is treated as on leave, so voting still works.
-  async function eotmOnLeaveIds() {
-    const today = eotmTodayISO();
+  async function eotmOnLeaveIds(day) {
+    const today = day || eotmTodayISO();
     try {
       const { data, error } = await sb.from('leave_requests').select('employee_id')
         .in('status', ['approved', 'pending']).lte('start_date', today).gte('end_date', today);
@@ -313,6 +320,47 @@
     }
   }
 
+  // ── Make-up vote: someone who missed yesterday can still vote for it today ──
+  // Only yesterday, never on the 1st (last month's results are already out), and not if they
+  // were on leave yesterday. Saved with yesterday's date, so it counts as that day's vote.
+  const eotmDayLabel = d => d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+  async function eotmVoteStatus() {
+    const me = String(currentUser.id);
+    const now = new Date(), y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const today = eotmTodayISO(now), yesterday = eotmTodayISO(y);
+    const canMakeUp = now.getDate() !== 1;
+    const [{ data: votes, error }, leaveToday, leaveYesterday] = await Promise.all([
+      sb.from('eotm_votes').select('id,nominee_id,reason,core_values,created_at,vote_date')
+        .eq('voter_id', currentUser.id).in('vote_date', canMakeUp ? [today, yesterday] : [today]),
+      eotmOnLeaveIds(today),
+      canMakeUp ? eotmOnLeaveIds(yesterday) : Promise.resolve(new Set()),
+    ]);
+    if (error) throw error;
+    const todayVote = (votes || []).find(v => v.vote_date === today) || null;
+    const votedYesterday = (votes || []).some(v => v.vote_date === yesterday);
+    const makeup = canMakeUp && !votedYesterday && !leaveYesterday.has(me)
+      ? { date: yesterday, monthKey: eotmMonthKey(y), label: eotmDayLabel(y), onLeave: leaveYesterday } : null;
+    return { todayVote, leaveToday, onLeaveToday: leaveToday.has(me), makeup };
+  }
+  async function eotmLoadUsers() {
+    const { data: users, error } = await sb.from('users').select('id,full_name,role')
+      .eq('is_active', true).eq('status', 'approved').eq('country', eotmCountry()).order('full_name');
+    if (error) throw error;
+    eotmState.users = (users || []).filter(u => u.id !== currentUser.id && !eotmNotVotable(u.full_name));
+  }
+  function eotmMakeupBanner() {
+    const m = eotmState.makeup; if (!m) return '';
+    if (eotmState.voteFor === 'yesterday') return `<div class="eotm-makeup"><div>🕐 <b>Recognising for yesterday — ${eotmEsc(m.label)}</b></div>
+      <div class="eotm-makeup-acts"><button class="eotm-makeup-btn ghost" onclick="eotmVoteFor('today')">Back to today</button></div></div>`;
+    return `<div class="eotm-makeup"><div>🕐 <b>You didn't recognise anyone yesterday (${eotmEsc(m.label)}).</b> You can still do it today.</div>
+      <div class="eotm-makeup-acts"><button class="eotm-makeup-btn" onclick="eotmVoteFor('yesterday')">Vote for yesterday</button>
+      ${eotmState.step === 'list' ? `<button class="eotm-makeup-btn ghost" onclick="eotmVoteFor('today')">Vote for today</button>` : ''}</div></div>`;
+  }
+  window.eotmVoteFor = function (which) {
+    eotmState.voteFor = which === 'yesterday' && eotmState.makeup ? 'yesterday' : 'today';
+    eotmLoadState();
+  };
+
   async function eotmLoadState() {
     eotmRenderLoading();
     try {
@@ -320,40 +368,38 @@
       // Send each person their points for last month (once, in the background)
       eotmSendMonthlyMessages(eotmCountry(), eotmPrevMonthKey(), eotmState.hof).catch(e => console.warn('EOTM messages:', e));
 
-      const today = eotmTodayISO();
-      const { data: myVote, error: voteErr } = await sb
-        .from('eotm_votes')
-        .select('id,nominee_id,reason,core_values,created_at')
-        .eq('voter_id', currentUser.id)
-        .eq('vote_date', today)
-        .maybeSingle();
-      if (voteErr) throw voteErr;
+      const st = await eotmVoteStatus();
+      eotmState.makeup = st.makeup;
+      if (!st.makeup) eotmState.voteFor = 'today';
+      eotmSetDotVisible((!st.todayVote && !st.onLeaveToday) || !!st.makeup);
 
+      if (eotmState.voteFor === 'yesterday') {          // make-up vote chosen from the banner
+        eotmState.onLeave = st.makeup.onLeave;            // yesterday's leave
+        await eotmLoadUsers();
+        eotmState.step = 'list'; eotmState.selected = null;
+        eotmRenderList('');
+        return;
+      }
+      const myVote = st.todayVote;
       if (myVote) {
         let nomineeName = '—';
         const { data: nomineeRow } = await sb.from('users').select('full_name').eq('id', myVote.nominee_id).maybeSingle();
         if (nomineeRow) nomineeName = nomineeRow.full_name;
         eotmState.todayVote = { ...myVote, nomineeName };
         eotmState.step = 'done';
-        eotmSetDotVisible(false);
         eotmRenderDone();
         return;
       }
-      eotmState.onLeave = await eotmOnLeaveIds();
-      if (eotmState.onLeave.has(String(currentUser.id))) {
+      eotmState.onLeave = st.leaveToday;
+      if (st.onLeaveToday) {
         eotmState.step = 'onleave';
-        eotmSetDotVisible(false);
         document.getElementById('eotm-body').innerHTML = `
+          ${eotmMakeupBanner()}
           <div class="eotm-done-title">You're on leave today</div>
           <div class="eotm-done-card">Star of the Day is paused for you while you're away. Enjoy your time off 🌴</div>`;
         return;
       }
-      eotmSetDotVisible(true);
-
-      const { data: users, error: usersErr } = await sb
-        .from('users').select('id,full_name,role').eq('is_active', true).eq('status', 'approved').eq('country', eotmCountry()).order('full_name');
-      if (usersErr) throw usersErr;
-      eotmState.users = (users || []).filter(u => u.id !== currentUser.id && !eotmNotVotable(u.full_name));
+      await eotmLoadUsers();
       eotmState.step = 'list';
       eotmState.selected = null;
       eotmRenderList('');
@@ -571,7 +617,7 @@
     const q = (filterText || '').toLowerCase();
     const rows = eotmState.users.filter(u => u.full_name.toLowerCase().includes(q));
     document.getElementById('eotm-body').innerHTML = `
-      ${eotmHofBlock()}
+      ${eotmHofBlock()}${eotmMakeupBanner()}
       <div class="eotm-note">Pick the teammate who stood out today and say why — they earn 10 points. Everyone in a department that achieves all its KPIs for the month also gets 50 points toward Employee of the Month. Nothing is shown until the winners are announced on the 1st (shown for the first 3 days of the month).</div>
       <input class="eotm-search f-inp" id="eotm-search" placeholder="Search teammates…" oninput="eotmFilterList(this.value)" value="${eotmEsc(filterText || '')}"/>
       <div id="eotm-list">
@@ -609,6 +655,7 @@
   function eotmRenderReasonStep() {
     document.getElementById('eotm-body').innerHTML = `
       <button class="eotm-back" onclick="eotmBackToList()">‹ Choose someone else</button>
+      ${eotmState.voteFor === 'yesterday' ? eotmMakeupBanner() : ''}
       <div class="eotm-reason-who">
         <span class="eotm-row-icon">${EOTM_ICON_PERSON}</span>
         <div class="eotm-row-text">
@@ -616,11 +663,11 @@
           <div class="eotm-row-role">Earns 10 points if you submit</div>
         </div>
       </div>
-      <label class="eotm-reason-label">1. Which value did they show today? <span style="font-weight:400;color:var(--txt3)">(pick one or more)</span></label>
+      <label class="eotm-reason-label">1. Which value did they show ${eotmState.voteFor === 'yesterday' ? 'yesterday' : 'today'}? <span style="font-weight:400;color:var(--txt3)">(pick one or more)</span></label>
       <div class="eotm-values">
         ${EOTM_CORE_VALUES.map(v => `<button type="button" class="eotm-value-chip" onclick="eotmToggleValue(this,'${v}')">${v}</button>`).join('')}
       </div>
-      <label class="eotm-reason-label">2. What did they do well today?</label>
+      <label class="eotm-reason-label">2. What did they do well ${eotmState.voteFor === 'yesterday' ? 'yesterday' : 'today'}?</label>
       <textarea class="eotm-reason-textarea f-inp" id="eotm-reason" maxlength="175" placeholder="e.g. Closed a tricky order and helped a teammate hit their target too."></textarea>
       <div class="eotm-char-count"><span id="eotm-char-count">0</span>/175</div>
       <button class="eotm-submit-btn incomplete" id="eotm-submit-btn" onclick="eotmSubmitVote()">Submit recognition</button>
@@ -669,14 +716,16 @@
     btn.disabled = true; btn.textContent = 'Submitting…';
     try {
       const today = eotmTodayISO();
+      const forY = eotmState.voteFor === 'yesterday' && eotmState.makeup;
       const { error } = await sb.from('eotm_votes').insert({
         voter_id: currentUser.id,
         nominee_id: eotmState.selected.id,
         reason,
         core_values: EOTM_CORE_VALUES.filter(v => eotmState.values.includes(v)),
-        vote_date: today,
-        month_key: eotmMonthKey(),
+        vote_date: forY ? eotmState.makeup.date : today,
+        month_key: forY ? eotmState.makeup.monthKey : eotmMonthKey(),
       });
+      eotmState.voteFor = 'today';                        // after either vote, back to the normal view
       if (error) {
         if (error.code === '23505') {
           // Someone else on this account already voted today (race / second tab) —
@@ -700,7 +749,7 @@
     const v = eotmState.todayVote;
     const days = eotmDaysUntilReveal();
     document.getElementById('eotm-body').innerHTML = `
-      ${eotmHofBlock()}
+      ${eotmHofBlock()}${eotmMakeupBanner()}
       <div class="eotm-done-title">You've recognized someone today</div>
       <div class="eotm-done-card">
         You picked <b>${eotmEsc(v.nomineeName)}</b>:
@@ -735,11 +784,8 @@
       eotmInjectOnce();
       // Quietly check today's vote status up front so the reminder dot
       // is accurate before the user ever opens the panel.
-      Promise.all([
-        sb.from('eotm_votes').select('id').eq('voter_id', currentUser.id).eq('vote_date', eotmTodayISO()).maybeSingle(),
-        eotmOnLeaveIds(),
-      ])
-        .then(([{ data }, onLeave]) => eotmSetDotVisible(!data && !onLeave.has(String(currentUser.id))))
+      eotmVoteStatus()
+        .then(st => eotmSetDotVisible((!st.todayVote && !st.onLeaveToday) || !!st.makeup))
         .catch(() => {});
     }
   }, 300);
