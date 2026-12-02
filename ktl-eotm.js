@@ -188,6 +188,12 @@
 .eotm-makeup-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;}
 .eotm-makeup-btn{padding:7px 14px;border-radius:999px;border:1px solid var(--royal);background:var(--royal);color:#fff;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;}
 .eotm-makeup-btn.ghost{background:transparent;color:var(--royal);}
+#eotm-toast{position:fixed;top:14px;left:50%;transform:translate(-50%,-160%);z-index:1200;width:min(520px,calc(100% - 24px));
+  background:#FFF7E6;border:1px solid #F6D7AE;color:#7A4B05;border-radius:14px;padding:12px 14px;box-shadow:0 12px 32px rgba(0,0,0,.18);
+  display:flex;align-items:center;gap:12px;font-size:13px;line-height:1.45;transition:transform .35s ease;}
+#eotm-toast.show{transform:translate(-50%,0);}
+#eotm-toast .t-txt{flex:1;min-width:0;}
+#eotm-toast .t-x{background:none;border:none;font-size:20px;line-height:1;color:#7A4B05;cursor:pointer;padding:2px 4px;}
 .eotm-done-card{background:var(--bg2);border-radius:14px;padding:16px;font-size:12.5px;
   color:var(--txt2);line-height:1.55;}
 .eotm-done-card b{color:var(--txt);}
@@ -359,6 +365,30 @@
   window.eotmVoteFor = function (which) {
     eotmState.voteFor = which === 'yesterday' && eotmState.makeup ? 'yesterday' : 'today';
     eotmLoadState();
+  };
+
+  // ── Make-up reminder pop-up: slides down when the app opens, if yesterday can still be voted for ──
+  let eotmToastTimer = null;
+  function eotmShowMakeupToast(makeup) {
+    if (!makeup || document.getElementById('eotm-toast')) return;
+    const t = document.createElement('div');
+    t.id = 'eotm-toast'; t.setAttribute('role', 'status');
+    t.innerHTML = `<div class="t-txt">🕐 <b>You didn't recognise anyone yesterday (${eotmEsc(makeup.label)}).</b> You can still do it today.</div>
+      <button class="eotm-makeup-btn" onclick="eotmToastVote()">Vote now</button>
+      <button class="t-x" onclick="eotmHideToast()" aria-label="Close">&times;</button>`;
+    document.body.appendChild(t);
+    requestAnimationFrame(() => requestAnimationFrame(() => t.classList.add('show')));   // slide down
+    eotmToastTimer = setTimeout(window.eotmHideToast, 60000);                           // gone after 1 minute
+  }
+  window.eotmHideToast = function () {
+    clearTimeout(eotmToastTimer);
+    const t = document.getElementById('eotm-toast'); if (!t) return;
+    t.classList.remove('show'); setTimeout(() => t.remove(), 400);
+  };
+  window.eotmToastVote = async function () {
+    window.eotmHideToast();
+    await window.eotmOpen();
+    if (eotmState.makeup) window.eotmVoteFor('yesterday');   // straight to yesterday's vote
   };
 
   async function eotmLoadState() {
@@ -785,7 +815,7 @@
       // Quietly check today's vote status up front so the reminder dot
       // is accurate before the user ever opens the panel.
       eotmVoteStatus()
-        .then(st => eotmSetDotVisible((!st.todayVote && !st.onLeaveToday) || !!st.makeup))
+        .then(st => { eotmSetDotVisible((!st.todayVote && !st.onLeaveToday) || !!st.makeup); eotmShowMakeupToast(st.makeup); })
         .catch(() => {});
     }
   }, 300);
