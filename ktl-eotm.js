@@ -70,6 +70,10 @@
     return `${y}-${eotmPad(m)}`;
   }
   const EOTM_DEPT_BONUS = 50;
+  // Voting for the current day opens at 3:00 pm (yesterday's make-up vote works all day)
+  const EOTM_OPEN_HOUR  = 15;
+  const EOTM_OPEN_LABEL = '3:00 pm';
+  const eotmTodayOpen = () => new Date().getHours() >= EOTM_OPEN_HOUR;
   // People who can't be voted for and never appear on the Employee of the Month board
   // (they can still vote). Matched by full name, ignoring capitals and extra spaces.
   const EOTM_NOT_VOTABLE = ['Ambrose Odokonyero', 'Raymond Mpamizo', 'Ivan Byamukama'];
@@ -429,6 +433,14 @@
           <div class="eotm-done-card">Star of the Day is paused for you while you're away. Enjoy your time off 🌴</div>`;
         return;
       }
+      if (!eotmTodayOpen()) {                            // today's voting opens at 3:00 pm
+        eotmState.step = 'closed';
+        document.getElementById('eotm-body').innerHTML = `
+          ${eotmHofBlock()}${eotmMakeupBanner()}
+          <div class="eotm-done-title">🕒 Today's Star of the Day voting opens at ${EOTM_OPEN_LABEL}.</div>
+          <div class="eotm-done-card">Come back after ${EOTM_OPEN_LABEL} to recognise a teammate.</div>`;
+        return;
+      }
       await eotmLoadUsers();
       eotmState.step = 'list';
       eotmState.selected = null;
@@ -739,6 +751,10 @@
     }
     if (reason.length > 175) {
       errEl.innerHTML = `<div class="eotm-err">Keep it to 175 characters or fewer (you have ${reason.length}).</div>`;
+      return;
+    }
+    if (!(eotmState.voteFor === 'yesterday' && eotmState.makeup) && !eotmTodayOpen()) {
+      errEl.innerHTML = `<div class="eotm-err">Voting for today opens at ${EOTM_OPEN_LABEL}.</div>`;
       return;
     }
     eotmState.busy = true;
