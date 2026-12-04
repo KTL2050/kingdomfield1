@@ -8867,8 +8867,9 @@ async function loadAttendanceScreen() {
 
   // Get current location
   _attCurrentLocation = await _attGetLocation();
-  // Push live location to DB so admin can track
-  if (_attCurrentLocation && currentUser?.id) {
+  // Push live location to DB so admin can track — only a real GPS reading,
+  // never the office fallback point (it put people on the map where they weren't).
+  if (_attCurrentLocation && _attLocationIsReal && currentUser?.id) {
     sb.from('live_locations').upsert({
       employee_id:   currentUser.id,
       employee_name: currentUser.full_name || 'Unknown',
@@ -9556,7 +9557,7 @@ async function _loadRepAttendanceView() {
   document.getElementById('rep-att-month').textContent = uniqueDays.size + ' days';
 
 // Location
-  if (_attCurrentLocation) {
+  if (_attCurrentLocation && _attLocationIsReal) {
     const addr = await _attReverseGeocode(_attCurrentLocation[0], _attCurrentLocation[1]);
     document.getElementById('att-rep-location').innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--royal)" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0118 0z"/><circle cx="12" cy="10" r="3"/></svg> ${addr}`;
     document.getElementById('att-rep-dist').textContent = '';
@@ -9569,6 +9570,15 @@ async function _loadRepAttendanceView() {
     if (!_attLocationIsReal && _attLocationError) {
       document.getElementById('att-rep-dist').innerHTML = `<span style="color:#A32D2D;">⚠ ${_attLocationError}</span>`;
     }
+  } else {
+    // No real GPS fix: say so, instead of showing the office point as a real place
+    document.getElementById('att-rep-location').textContent = '⚠ Location not available — tap Enable Location';
+    document.getElementById('att-rep-dist-badge').textContent = 'No GPS';
+    document.getElementById('att-range-badge').textContent   = '⚠ No GPS';
+    document.getElementById('att-range-badge').style.cssText = 'font-size:10px;padding:3px 9px;border-radius:20px;background:#FCEBEB;color:#A32D2D;font-weight:700;';
+    const enableBtn = document.getElementById('att-enable-loc-btn');
+    if (enableBtn) enableBtn.style.display = 'inline-block';
+    document.getElementById('att-rep-dist').innerHTML = _attLocationError ? `<span style="color:#A32D2D;">⚠ ${_attLocationError}</span>` : '';
   }
 
   // Map
@@ -10202,17 +10212,17 @@ function _initAttRepMap() {
   const wrap = document.getElementById('att-rep-map-wrap'); if (!wrap) return;
   if (_attRepMap) { _attRepMap.remove(); _attRepMap = null; }
 
-  const center = _attCurrentLocation || COUNTRY_MAP_CENTRE[myCountry()] || ATT_OFFICE;
+  const center = (_attLocationIsReal && _attCurrentLocation) || COUNTRY_MAP_CENTRE[myCountry()] || ATT_OFFICE;
   _attRepMap = L.map(wrap, { zoomControl: true, scrollWheelZoom: false }).setView(center, 15);
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(_attRepMap);
-  if (_attCurrentLocation) L.marker(_attCurrentLocation, { icon: _attBlueDot() }).addTo(_attRepMap).bindPopup('You');
+  if (_attCurrentLocation && _attLocationIsReal) L.marker(_attCurrentLocation, { icon: _attBlueDot() }).addTo(_attRepMap).bindPopup('You');
 }
 
 function refreshAttMap()    { loadAttendanceScreen(); }
 function refreshRepAttMap() {
   _attGetLocation().then(loc => {
     _attCurrentLocation = loc;
-    if (loc && currentUser?.id) {
+    if (loc && _attLocationIsReal && currentUser?.id) {
       sb.from('live_locations').upsert({
         employee_id:   currentUser.id,
         employee_name: currentUser.full_name || 'Unknown',
