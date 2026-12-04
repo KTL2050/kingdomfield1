@@ -358,6 +358,20 @@
     if (error) throw error;
     eotmState.users = (users || []).filter(u => u.id !== currentUser.id && !eotmNotVotable(u.full_name));
   }
+  // Not 3 in a row: nobody can be picked if that would make three of your votes in a row
+  // (in voting-day order) for the same person — for today's vote or a vote for yesterday.
+  async function eotmBlockedNominees(dateISO) {
+    const { data, error } = await sb.from('eotm_votes').select('nominee_id,vote_date')
+      .eq('voter_id', currentUser.id).order('vote_date', { ascending: false }).limit(10);
+    if (error) { console.warn('EOTM streak check failed', error); return new Set(); }
+    const before = (data || []).filter(v => v.vote_date < dateISO).map(v => String(v.nominee_id));            // newest first
+    const after  = (data || []).filter(v => v.vote_date > dateISO).map(v => String(v.nominee_id)).reverse();  // oldest first
+    const out = new Set();
+    if (before[0] && before[0] === before[1]) out.add(before[0]);   // last two were them
+    if (before[0] && before[0] === after[0])  out.add(before[0]);   // the day before AND the day after were them
+    if (after[0]  && after[0]  === after[1])  out.add(after[0]);    // the next two were them
+    return out;
+  }
   function eotmMakeupBanner() {
     const m = eotmState.makeup; if (!m) return '';
     if (eotmState.voteFor === 'yesterday') return `<div class="eotm-makeup"><div>🕐 <b>Recognising for yesterday — ${eotmEsc(m.label)}</b></div>
@@ -410,6 +424,7 @@
       if (eotmState.voteFor === 'yesterday') {          // make-up vote chosen from the banner
         eotmState.onLeave = st.makeup.onLeave;            // yesterday's leave
         await eotmLoadUsers();
+        eotmState.blocked = await eotmBlockedNominees(st.makeup.date);
         eotmState.step = 'list'; eotmState.selected = null;
         eotmRenderList('');
         return;
@@ -442,6 +457,7 @@
         return;
       }
       await eotmLoadUsers();
+      eotmState.blocked = await eotmBlockedNominees(eotmTodayISO());
       eotmState.step = 'list';
       eotmState.selected = null;
       eotmRenderList('');
@@ -660,11 +676,11 @@
     const rows = eotmState.users.filter(u => u.full_name.toLowerCase().includes(q));
     document.getElementById('eotm-body').innerHTML = `
       ${eotmHofBlock()}${eotmMakeupBanner()}
-      <div class="eotm-note">Pick the teammate who stood out today and say why — they earn 10 points. Everyone in a department that achieves all its KPIs for the month also gets 50 points toward Employee of the Month. Nothing is shown until the winners are announced on the 1st (shown for the first 3 days of the month).</div>
+      <div class="eotm-note">Pick the teammate who stood out today and say why — they earn 10 points. You can't pick the same person three times in a row. Everyone in a department that achieves all its KPIs for the month also gets 50 points toward Employee of the Month. Nothing is shown until the winners are announced on the 1st (shown for the first 3 days of the month).</div>
       <input class="eotm-search f-inp" id="eotm-search" placeholder="Search teammates…" oninput="eotmFilterList(this.value)" value="${eotmEsc(filterText || '')}"/>
       <div id="eotm-list">
         ${rows.length === 0 ? '<div class="eotm-empty">No matching teammates.</div>' : rows.map(u => `
-          <div class="eotm-row${eotmState.onLeave?.has(String(u.id)) ? ' eotm-row-off' : ''}">
+          <div class="eotm-row${eotmState.onLeave?.has(String(u.id)) || eotmState.blocked?.has(String(u.id)) ? ' eotm-row-off' : ''}">
             <span class="eotm-row-icon">${EOTM_ICON_PERSON}</span>
             <div class="eotm-row-text">
               <div class="eotm-row-name">${eotmEsc(u.full_name)}</div>
@@ -672,6 +688,8 @@
             </div>
             ${eotmState.onLeave?.has(String(u.id))
               ? `<span class="eotm-row-leave">On leave</span>`
+              : eotmState.blocked?.has(String(u.id))
+              ? `<span class="eotm-row-leave">Picked last 2 times</span>`
               : `<button class="eotm-row-btn" onclick="eotmSelectNominee('${u.id}','${eotmEsc(u.full_name).replace(/'/g, "\\'")}')">Recognize</button>`}
           </div>`).join('')}
       </div>`;
@@ -682,6 +700,7 @@
   const EOTM_CORE_VALUES = ['Customer Focus', 'Excellence', 'Performance', 'Collaboration', 'Innovation'];
 
   window.eotmSelectNominee = function (id, name) {
+    if (eotmState.blocked?.has(String(id))) return;
     eotmState.selected = { id, name };
     eotmState.values = [];
     eotmState.step = 'reason';
