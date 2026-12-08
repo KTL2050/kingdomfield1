@@ -2708,7 +2708,13 @@ window.onload = async () => {
     currentUser = JSON.parse(stored);
     // Re-read the account: picks up country / approval changes and deactivation since the last visit
     try {
-      const { data: fresh } = await sb.from('users').select('*').eq('id', currentUser.id).maybeSingle();
+      // Don't let a slow or unreachable database hold the app on "Checking session…":
+      // after 8 seconds carry on with the account saved on this device.
+      const res = await Promise.race([
+        sb.from('users').select('*').eq('id', currentUser.id).maybeSingle(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Account check timed out')), 8000)),
+      ]);
+      const fresh = res?.data;
       if (fresh) { currentUser = { ...fresh }; localStorage.setItem('ktl_user', JSON.stringify(currentUser)); }
       if (fresh && fresh.is_active === false) { hideLoading(); backToLogin(); return; }
       if (fresh && (fresh.status || 'approved') !== 'approved') { hideLoading(); showPending(fresh); return; }
