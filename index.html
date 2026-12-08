@@ -2860,7 +2860,12 @@ async function bootApp() {
 
     if (!isSalesRep()) {
       setLoading('Loading team data...');
-      await _ensureRepCache();
+      // Same 8-second limit as the account check: a slow database mustn't hold the app here.
+      // If it times out, the staff-name list is loaded again the next time it's needed.
+      await Promise.race([
+        _ensureRepCache(),
+        new Promise(resolve => setTimeout(resolve, 8000)),
+      ]);
     }
 
     document.getElementById('app').classList.remove('hidden');
