@@ -710,6 +710,7 @@ const REPORTS = [
     { key:'products', label:'Confirmed Purchases', type:'num', total:true, r:true },
     { key:'status',   label:'Status',     type:'badge' },
     { key:'created',  label:'Submitted',  type:'datetime' },
+    { key:'note',     label:'Note',       type:'text' },
   ],
   async run() {
     const orders  = applyOrderFilters(await fetchOrders());
@@ -718,6 +719,7 @@ const REPORTS = [
       ref: o.order_ref, date: o.order_date, store: o.client_name || '—',
       rep: userName(o.created_by), listed: Number(o.item_count || 0), products: byOrder[o.id] || 0,
       status: o.status, created: o.created_at,
+      note: o.admin_reason ? 'Added by admin — ' + o.admin_reason : '',
     }));
   },
 },

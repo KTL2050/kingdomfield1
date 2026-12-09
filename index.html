@@ -1323,7 +1323,8 @@ body.role-rep #sync-status         { color: rgba(255,255,255,0.6); }
         <div style="display:grid;grid-template-columns:1fr 320px;gap:14px;" class="listing-layout">
           <div>
             <div class="card">
-              <div class="card-hdr"><span class="card-title">Listing Details</span></div>
+              <div class="card-hdr"><span class="card-title">Listing Details</span>
+                <button class="btn btn-sm" id="admin-missed-btn" style="display:none;" onclick="openAdminMissedListing()">➕ Add missed listing</button></div>
               <div class="fgrid">
                 <div class="fg"><label class="flbl">Store / Client <a onclick="refreshLists()" style="float:right;font-weight:500;color:var(--royal);cursor:pointer;">↻ Refresh list</a></label>
                   <select class="fin" id="order-client" onchange="loadClientProducts()"><option value="">— Select store —</option></select>
@@ -2859,6 +2860,7 @@ async function bootApp() {
     document.getElementById('change-password-screen').classList.add('hidden');
     buildNav('sidebar-nav'); buildNav('drawer-nav', true);
     updateUserUI(); applyRoleUI();
+    const amb = document.getElementById('admin-missed-btn'); if (amb) amb.style.display = canAdmin() ? '' : 'none';
 
     if (!isSalesRep()) {
       setLoading('Loading team data...');
@@ -4618,6 +4620,112 @@ async function _finaliseListing(order, items, client, orderRef){
 
   loadSavedListingsPanel();
   alert(`Listing ${orderRef} saved successfully! You can now share it below.`);
+}
+
+// ─── ADMIN: ADD A MISSED LISTING (backdated) ─────────────────────────────────
+// For a rep who couldn't list in time (e.g. the system was down): an admin creates the listing
+// under the rep's name, dated up to 14 days back. It's a normal listing, so the Wallet still only
+// pays for SKUs the store actually bought on or after that date, at the usual 0/1/3 points.
+const ADMIN_LISTING_MAX_DAYS = 14;
+let _amlPreview = null;
+const _amlDay = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const _amlErr = m => `<div class="alert ar" style="margin-top:10px;">${_xEsc(m)}</div>`;
+async function openAdminMissedListing() {
+  if (!canAdmin()) return;
+  document.getElementById('aml-dialog')?.remove();
+  const { data: reps } = await sb.from('users').select('id,full_name').eq('role', 'sales_rep')
+    .eq('is_active', true).eq('status', 'approved').eq('country', viewCountry()).order('full_name');
+  const today = new Date(), min = new Date(today.getFullYear(), today.getMonth(), today.getDate() - ADMIN_LISTING_MAX_DAYS);
+  const d = document.createElement('div'); d.id = 'aml-dialog'; d.className = 'confirm-overlay';
+  d.innerHTML = `<div class="confirm-box" style="max-width:660px;width:94%;max-height:90vh;overflow:auto;text-align:left;">
+    <div style="font-size:16px;font-weight:700;margin-bottom:4px;">➕ Add missed listing</div>
+    <div style="font-size:12px;color:var(--txt3);margin-bottom:14px;">For a rep who couldn't list in time (e.g. system down). Saved under the rep's name; the Wallet still only pays for SKUs the store actually bought on or after the listing date.</div>
+    <div class="fgrid">
+      <div class="fg"><label class="flbl">Sales rep</label><select class="fin" id="aml-rep"><option value="">— Select rep —</option>${(reps||[]).map(r => `<option value="${r.id}">${_xEsc(r.full_name)}</option>`).join('')}</select></div>
+      <div class="fg"><label class="flbl">Store</label><select class="fin" id="aml-store" onchange="_amlReset()"><option value="">— Select store —</option>${allClients.map(c => `<option value="${c.id}">${_xEsc(c.name)}</option>`).join('')}</select></div>
+      <div class="fg"><label class="flbl">Listing date (up to ${ADMIN_LISTING_MAX_DAYS} days back)</label><input type="date" class="fin" id="aml-date" min="${_amlDay(min)}" max="${_amlDay(today)}" value="${_amlDay(today)}"/></div>
+    </div>
+    <div class="fg"><label class="flbl">SKUs — one per line, or separated by commas</label><textarea class="fin" id="aml-skus" rows="4" oninput="_amlReset()" style="resize:vertical;font-family:'SF Mono','Courier New',monospace;"></textarea></div>
+    <div class="fg"><label class="flbl">Reason — required</label><input class="fin" id="aml-reason" maxlength="200" placeholder="e.g. System down 9 Dec — couldn't list at BEND 25"/></div>
+    <div id="aml-preview"></div><div id="aml-err"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap;">
+      <button class="btn" onclick="document.getElementById('aml-dialog').remove()">Cancel</button>
+      <button class="btn" onclick="amlPreview()">Check SKUs</button>
+      <button class="btn btn-royal" id="aml-save" onclick="amlSave()" disabled>Create listing</button>
+    </div></div>`;
+  document.body.appendChild(d);
+}
+function _amlReset() { _amlPreview = null; const s = document.getElementById('aml-save'); if (s) s.disabled = true; const p = document.getElementById('aml-preview'); if (p) p.innerHTML = ''; }
+async function amlPreview() {
+  const err = document.getElementById('aml-err'); err.innerHTML = ''; _amlReset();
+  const storeId = document.getElementById('aml-store').value;
+  const skus = [...new Set(document.getElementById('aml-skus').value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean))];
+  if (!storeId) { err.innerHTML = _amlErr('Pick the store first.'); return; }
+  if (!skus.length) { err.innerHTML = _amlErr('Paste at least one SKU.'); return; }
+  const box = document.getElementById('aml-preview'); box.innerHTML = '<div class="empty-state" style="padding:10px;">Checking SKUs…</div>';
+  // SKUs on the four listing lists (the same SKUs a rep can list), and the product master
+  const listBySku = new Map();
+  (await Promise.all(LISTING_TABLES.map(getTableSkus))).flat().forEach(r => { if (r.sku) listBySku.set(_phNorm(r.sku), r); });
+  const prodBySku = new Map(); allProducts.forEach(p => { if (p.sku) prodBySku.set(_phNorm(p.sku), p); });
+  // Already listed at this store, by anyone → skipped so nobody is paid twice
+  const listed = new Set();
+  const { data: past } = await sb.from('orders').select('id').eq('client_id', String(storeId)).in('status', ['submitted', 'fulfilled', 'partial']);
+  const ids = (past || []).map(o => o.id);
+  for (let i = 0; i < ids.length; i += 200) {
+    for (let from = 0; ; from += 1000) {
+      const { data: its } = await sb.from('order_items').select('sku').in('order_id', ids.slice(i, i + 200)).range(from, from + 999);
+      (its || []).forEach(x => listed.add(_phNorm(x.sku)));
+      if (!its || its.length < 1000) break;
+    }
+  }
+  const rows = skus.map(s => {
+    const k = _phNorm(s), l = listBySku.get(k), p = prodBySku.get(k);
+    if (!l) return { sku: s, status: 'missing', note: '❌ Not on any listing list — skipped' };
+    if (listed.has(k)) return { sku: l.sku, name: l.item_name || p?.name || '', status: 'dup', note: '⚠️ Already listed at this store — skipped' };
+    return { sku: l.sku, name: l.item_name || p?.name || '', table: l._table, points: LIST_POINTS[l._table] ?? 1, product: p || null, status: 'ok' };
+  });
+  const ok = rows.filter(r => r.status === 'ok');
+  box.innerHTML = `<div style="overflow-x:auto;margin-top:6px;"><table style="font-size:12px;width:100%;">
+    <thead><tr><th>SKU</th><th>Product</th><th>List</th><th style="text-align:right;">Points</th></tr></thead>
+    <tbody>${rows.map(r => `<tr${r.status === 'ok' ? '' : ' style="color:var(--txt3);"'}><td class="mono">${_xEsc(r.sku)}</td>
+      <td>${_xEsc(r.name || '—')}${r.note ? `<div style="font-size:11px;">${_xEsc(r.note)}</div>` : ''}</td>
+      <td>${r.table ? _xEsc(TABLE_META[r.table]?.label || r.table) : '—'}</td>
+      <td style="text-align:right;">${r.status === 'ok' ? r.points : '—'}</td></tr>`).join('')}</tbody></table></div>
+    <div style="font-size:12px;margin-top:8px;"><strong>${ok.length}</strong> of ${rows.length} SKUs will be listed · up to <strong>${ok.reduce((s, r) => s + r.points, 0)} points</strong> if the store bought them all.</div>`;
+  _amlPreview = { storeId, rows };
+  document.getElementById('aml-save').disabled = ok.length === 0;
+}
+async function amlSave() {
+  const err = document.getElementById('aml-err'); err.innerHTML = '';
+  const p = _amlPreview, repSel = document.getElementById('aml-rep');
+  const repId = repSel.value, storeId = document.getElementById('aml-store').value;
+  const date = document.getElementById('aml-date').value, reason = document.getElementById('aml-reason').value.trim();
+  const today = new Date(), min = _amlDay(new Date(today.getFullYear(), today.getMonth(), today.getDate() - ADMIN_LISTING_MAX_DAYS));
+  if (!p || p.storeId !== storeId) { err.innerHTML = _amlErr('Click "Check SKUs" again — the store or SKUs changed.'); return; }
+  if (!repId) { err.innerHTML = _amlErr('Pick the sales rep.'); return; }
+  if (!date || date < min || date > _amlDay(today)) { err.innerHTML = _amlErr(`The listing date must be within the last ${ADMIN_LISTING_MAX_DAYS} days.`); return; }
+  if (!reason) { err.innerHTML = _amlErr('Write the reason for adding this listing.'); return; }
+  const ok = p.rows.filter(r => r.status === 'ok');
+  const client = allClients.find(c => String(c.id) === String(storeId));
+  const btn = document.getElementById('aml-save'); btn.disabled = true; btn.textContent = 'Saving…';
+  const ref = 'LST-' + Date.now().toString().slice(-6);
+  const { data: order, error } = await sb.from('orders').insert({
+    order_ref: ref, client_id: String(storeId), client_name: client?.name || '', order_date: date,
+    status: 'submitted', item_count: ok.length, created_by: repId,
+    admin_added_by: currentUser.id, admin_reason: reason,
+  }).select().single();
+  if (error) { err.innerHTML = _amlErr('Could not save: ' + error.message); btn.disabled = false; btn.textContent = 'Create listing'; return; }
+  const { error: e2 } = await sb.from('order_items').insert(ok.map(r => ({
+    order_id: order.id, product_id: r.product?.id || null, sku: r.sku, product_name: r.name,
+    qty_ordered: 1, unit_price: Number(r.product?.rate || 0), line_total: Number(r.product?.rate || 0), points: r.points,
+  })));
+  if (e2) {
+    await sb.from('orders').delete().eq('id', order.id);   // don't leave a listing with no items
+    err.innerHTML = _amlErr('Could not save the items: ' + e2.message); btn.disabled = false; btn.textContent = 'Create listing'; return;
+  }
+  document.getElementById('aml-dialog').remove();
+  loadSavedListingsPanel?.();
+  alert(`✅ Listing ${ref} added for ${repSel.options[repSel.selectedIndex].text} at ${client?.name || 'the store'}, dated ${date} — ${ok.length} SKU${ok.length === 1 ? '' : 's'}.`);
 }
 
 function saveDraft(){submitListing('draft');}
@@ -6914,7 +7022,7 @@ async function loadSavedListingsPanel() {
 
   // ── Today tab ──
   let todayQuery = sb.from('orders')
-    .select('id,order_ref,client_name,order_date,item_count,status,created_at')
+    .select('id,order_ref,client_name,order_date,item_count,status,created_at,admin_reason')
     .gte('order_date', today)
     .order('created_at', { ascending: false });
   if (isSalesRep()) todayQuery = todayQuery.eq('created_by', currentUser.id);
@@ -6929,7 +7037,7 @@ async function loadSavedListingsPanel() {
 
 async function loadSavedListingsAll() {
   let query = sb.from('orders')
-    .select('id,order_ref,client_name,order_date,item_count,status,created_at')
+    .select('id,order_ref,client_name,order_date,item_count,status,created_at,admin_reason')
     .order('created_at', { ascending: false })
     .limit(30);
   if (isSalesRep()) query = query.eq('created_by', currentUser.id);
@@ -6951,6 +7059,7 @@ function renderSavedListingsTab(tabId, orders) {
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
           <span class="sl-ref">${o.order_ref || '—'}</span>
           <span class="badge ${statusBadge[o.status] || 'bb'}" style="font-size:9.5px;">${(o.status||'').charAt(0).toUpperCase()+(o.status||'').slice(1)}</span>
+          ${o.admin_reason ? `<span class="badge bgold" style="font-size:9.5px;" title="${_xEsc(o.admin_reason)}">Added by admin</span>` : ''}
         </div>
         <div class="sl-meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${(o.client_name || '—').slice(0, 20)} · ${o.order_date || ''} · <strong>${o.item_count || 0} items</strong></div>
       </div>
