@@ -1097,7 +1097,7 @@ body.role-rep #sync-status         { color: rgba(255,255,255,0.6); }
                 <button onclick="DailyReport.openSend()" style="display:flex;align-items:center;gap:6px;padding:8px 14px;border-radius:9px;background:var(--gold-mid);color:#fff;border:none;cursor:pointer;font-size:12px;font-weight:600;font-family:inherit;box-shadow:0 2px 6px rgba(212,160,23,0.3);">
                   📤 Send today's report
                 </button>
-                <button onclick="openActivityModal()" style="display:flex;align-items:center;gap:6px;padding:8px 15px;border-radius:9px;background:var(--royal);color:#fff;border:none;cursor:pointer;font-size:12.5px;font-weight:700;font-family:inherit;box-shadow:0 2px 8px rgba(37,99,235,0.3);">📍 Punch In</button>
+                <button id="fv-punchin-btn" onclick="openActivityModal()" style="display:flex;align-items:center;gap:6px;padding:8px 15px;border-radius:9px;background:var(--royal);color:#fff;border:none;cursor:pointer;font-size:12.5px;font-weight:700;font-family:inherit;box-shadow:0 2px 8px rgba(37,99,235,0.3);">📍 Punch In</button>
               </div>
             </div>
             <div id="att-punch-list" style="padding:6px 18px 14px;">
@@ -1325,7 +1325,7 @@ body.role-rep #sync-status         { color: rgba(255,255,255,0.6); }
             <div class="card">
               <div class="card-hdr"><span class="card-title">Listing Details</span></div>
               <div class="fgrid">
-                <div class="fg"><label class="flbl">Store / Client</label>
+                <div class="fg"><label class="flbl">Store / Client <a onclick="refreshLists()" style="float:right;font-weight:500;color:var(--royal);cursor:pointer;">↻ Refresh list</a></label>
                   <select class="fin" id="order-client" onchange="loadClientProducts()"><option value="">— Select store —</option></select>
                 </div>
                 <div class="fg"><label class="flbl">Listing Reference</label><input class="fin" id="order-ref" readonly style="background:var(--bg2);color:var(--txt3);font-family:'SF Mono','Courier New',monospace;font-size:12px;"/></div>
@@ -2778,6 +2778,7 @@ async function doLogin() {
     currentUser = { ...user };
     localStorage.setItem('ktl_user', JSON.stringify(currentUser));
     if (user.must_change_password) { hideLoading(); showChangePasswordScreen(); return; }
+    await _listCacheClear();
     await bootApp();
   } catch(e) { hideLoading(); errEl.textContent='Connection error: '+e.message; errEl.style.display='block'; }
 }
@@ -2847,6 +2848,7 @@ async function saveNewPassword() {
   currentUser.must_change_password = false; currentUser.password_hash = newPass;
   localStorage.setItem('ktl_user', JSON.stringify(currentUser));
   document.getElementById('change-password-screen').classList.add('hidden');
+  await _listCacheClear();
   await bootApp();
 }
 
@@ -2989,6 +2991,7 @@ function signOut() {
     sb.from('live_locations').delete().eq('employee_id', currentUser.id).then(() => {});
   }
   localStorage.removeItem('ktl_user');
+  _listCacheClear();
   currentUser=null; allClients=[]; visibleClients=[]; allProducts=[];
   _skuCache={}; _clientBrandCache={};
   document.getElementById('app').classList.add('hidden');
@@ -3050,14 +3053,58 @@ function setLoading(msg){document.getElementById('loading-overlay').style.displa
 function hideLoading(){document.getElementById('loading-overlay').style.display='none';}
 function showLogin(){document.getElementById('login-screen').classList.remove('hidden');}
 
+// ─── PRODUCT & CLIENT LISTS KEPT ON THIS PHONE ──────────────────────────────
+// Every app open used to download the full product list (~2,100) and all clients — a big,
+// repeated load on the small database. Now: products are kept for 1 day, clients and this
+// rep's assigned stores for 6 hours. Refreshed at sign-in, after a Zoho sync, and with
+// "Refresh list"; cleared at sign-out. If the phone can't store them, it simply downloads as before.
+const PRODUCTS_KEEP_MS = 24 * 3600 * 1000;
+const CLIENTS_KEEP_MS  =  6 * 3600 * 1000;
+const _listKey = part => `${part}:${currentUser?.id}:${currentUser?.role}`;
+let _listDBp = null;
+function _listDB() {
+  return _listDBp || (_listDBp = new Promise((res, rej) => {
+    const r = indexedDB.open('ktl-lists', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('lists');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+}
+async function _listCacheGet(part, maxAgeMs) {
+  try {
+    const db = await _listDB();
+    const v = await new Promise((res, rej) => { const q = db.transaction('lists').objectStore('lists').get(_listKey(part)); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    return v && Date.now() - v.at < maxAgeMs ? v.data : null;
+  } catch (e) { return null; }
+}
+async function _listCachePut(part, data) {
+  try { const db = await _listDB(); db.transaction('lists', 'readwrite').objectStore('lists').put({ at: Date.now(), data }, _listKey(part)); } catch (e) {}
+}
+async function _listCacheClear() {
+  try { const db = await _listDB(); const st = db.transaction('lists', 'readwrite').objectStore('lists'); ['clients', 'products'].forEach(p => st.delete(_listKey(p))); } catch (e) {}
+}
+// "Refresh list" link next to the store picker
+async function refreshLists() {
+  await Promise.all([loadClients(true), loadProducts(true)]);
+  const s = document.getElementById('sync-status'); if (s) s.textContent = `${visibleClients.length} clients · ${allProducts.length} products`;
+}
+
 // ─── CLIENTS ───────────────────────────────────────────────────────────────────
-async function loadClients() {
-  const { data } = await sb.from('clients').select('*').eq('status','active').order('name');
-  allClients = data || [];
+async function loadClients(force) {
+  let c = force ? null : await _listCacheGet('clients', CLIENTS_KEEP_MS);
+  if (!c) {
+    const { data, error } = await sb.from('clients').select('*').eq('status','active').order('name');
+    let ids = null, ok = !error && !!data;
+    if (isSalesRep()) {
+      const { data: asgn, error: e2 } = await sb.from('client_assignments').select('client_id').eq('user_id', currentUser.id);
+      ids = (asgn||[]).map(a=>String(a.client_id)); if (e2) ok = false;
+    }
+    c = { all: data || [], ids };
+    if (ok) _listCachePut('clients', c);            // only keep a complete download
+  }
+  allClients = c.all;
   if (isSalesRep()) {
-    const { data: asgn } = await sb.from('client_assignments').select('client_id').eq('user_id', currentUser.id);
-    const ids = new Set((asgn||[]).map(a=>String(a.client_id)));
-    visibleClients = allClients.filter(c=>ids.has(String(c.id)));
+    const ids = new Set(c.ids || []);
+    visibleClients = allClients.filter(x=>ids.has(String(x.id)));
   } else {
     visibleClients = allClients;
   }
@@ -3075,19 +3122,22 @@ function populateClientDropdowns() {
   });
 }
 
-async function loadProducts() {
+async function loadProducts(force) {
+  const kept = force ? null : await _listCacheGet('products', PRODUCTS_KEEP_MS);
+  if (kept) { allProducts = kept; _fillProductPicker(); return; }
   let allData = [];
+  let complete = true;
   let from = 0;
   const pageSize = 1000;
-  
+
   while (true) {
     const { data, error } = await sb
       .from('products')
       .select('*')
       .order('name')
       .range(from, from + pageSize - 1);
-    
-    if (error) { console.error('Error loading products:', error); break; }
+
+    if (error) { console.error('Error loading products:', error); complete = false; break; }
     if (!data || data.length === 0) break;
     
     allData = allData.concat(data);
@@ -3096,12 +3146,14 @@ async function loadProducts() {
   }
   
   allProducts = allData;
-  
-  const el = document.getElementById('t-product');
-  if (el) el.innerHTML = '<option value="">Select product</option>' + 
-    allProducts.map(p => `<option value="${p.id}">${p.sku} — ${p.name.slice(0,40)}</option>`).join('');
-    
+  if (complete && allData.length) _listCachePut('products', allData);
+  _fillProductPicker();
   console.log(`✅ Loaded ${allProducts.length} products total`);
+}
+function _fillProductPicker() {
+  const el = document.getElementById('t-product');
+  if (el) el.innerHTML = '<option value="">Select product</option>' +
+    allProducts.map(p => `<option value="${p.id}">${p.sku} — ${p.name.slice(0,40)}</option>`).join('');
 }
 
 // ─── DASHBOARD ─────────────────────────────────────────────────────────────────
@@ -6004,7 +6056,7 @@ try {
     window._syncRunning = false;
     startBtn.disabled = false; startBtn.textContent = '⟳ Sync Again';
     closeBtn.disabled = false; closeBtn.textContent = 'Close';
-    await loadClients(); await loadProducts();
+    await loadClients(true); await loadProducts(true);
     document.getElementById('sync-status').textContent = `✅ Synced · ${visibleClients.length} clients · ${allProducts.length} products`;
     if (currentScreen === 'dashboard') loadDashboard();
     return;
@@ -6160,8 +6212,8 @@ syncLog(`✅ Page ${page}: ${invoicesProcessed} invoices → ${lineItemsSaved} l
   closeBtn.textContent = 'Close';
 
   await refreshActiveClients();
-  await loadClients();
-  await loadProducts();
+  await loadClients(true);
+  await loadProducts(true);
   const isMob = window.innerWidth <= 768;
   document.getElementById('sync-status').textContent = isMob ? `${visibleClients.length} clients` : `✅ Synced · ${visibleClients.length} clients · ${allProducts.length} products`;
   if (currentScreen === 'dashboard') loadDashboard();
@@ -9411,6 +9463,15 @@ async function _renderAttPunchList(elId) {
 
   const rows = data || [];
   const active = rows.filter(a => a.status === 'Punched In');
+  // One open visit at a time: the main Punch In button waits until it's punched out
+  const pb = document.getElementById('fv-punchin-btn');
+  if (pb) {
+    const busy = active.length > 0;
+    pb.disabled = busy;
+    pb.style.opacity = busy ? '.45' : '';
+    pb.style.cursor = busy ? 'not-allowed' : 'pointer';
+    pb.title = busy ? 'Punch out of your current visit first' : '';
+  }
   const recent = rows.filter(a => a.status === 'Completed').slice(0, 5);
 
   if (active.length === 0 && recent.length === 0) {
@@ -11107,6 +11168,7 @@ function filterActivities() {
 
 async function openActivityModal(existingId = null) {
   const isPunchOut = !!existingId;
+  if (!isPunchOut) window._punchInPendingId = 'act_' + Date.now();
   let existing = null;
   if (isPunchOut) {
     existing = crmActivities.find(a => a.id === existingId) || null;
@@ -11259,7 +11321,22 @@ function _actFeedbackPlaceholder(type) {
   return prompts[type] || 'How did it go? Any feedback…';
 }
 
+// Extra taps while a punch-in is running are ignored. The button used to stay tappable
+// until the first database check answered; on a slow database each tap saved its own visit.
+let _punchInBusy = false;
 async function punchInActivity() {
+  if (_punchInBusy) return;
+  _punchInBusy = true;
+  const btn = document.getElementById('act-punchin-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Punching in…'; }
+  try { await _punchInActivityInner(); }
+  finally {
+    _punchInBusy = false;
+    const b = document.getElementById('act-punchin-btn');   // form still open = something to fix
+    if (b) { b.disabled = false; b.textContent = '📍 Punch In'; }
+  }
+}
+async function _punchInActivityInner() {
   const openCheck = await sb.from('field_visits').select('id')
     .eq('employee_id', currentUser?.id).eq('status', 'Punched In').limit(1).maybeSingle();
   if (openCheck.data) {
@@ -11299,7 +11376,7 @@ async function punchInActivity() {
   const addr = await _attReverseGeocode(loc[0], loc[1]);
 
   const act = {
-    id: 'act_' + Date.now(),
+    id: window._punchInPendingId || ('act_' + Date.now()),   // same id on a retry → can't save twice
     type, contact_name,
     phone: document.getElementById('act-phone')?.value?.trim() || '',
     date: document.getElementById('act-date').value,
@@ -11328,6 +11405,7 @@ async function punchInActivity() {
   let error = null;
   try {
     ({ error } = await sb.from('field_visits').insert(fvPayload));
+    if (error && error.code === '23505') error = null;      // an earlier try already saved this visit
     // If the cover columns haven't been added yet, still save the punch (cover info goes into notes)
     if (error && isCover && (error.code === 'PGRST204' || error.code === '42703' || /column/i.test(error.message || ''))) {
       const tag = `[COVER${cover_for ? ' for ' + cover_for : ''}] `;
@@ -11342,6 +11420,7 @@ async function punchInActivity() {
   }
   crmActivities.unshift(act);
   saveCRM('activities', crmActivities);
+  window._punchInPendingId = null;
 
   document.getElementById('crm-activity-modal')?.remove();
   if (currentScreen === 'crm-activities') loadActivitiesScreen();
