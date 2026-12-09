@@ -185,6 +185,6 @@
     renderCountryControl();
     hideUgandaOnlyControls();
     refreshPendingCount().catch(() => {});
-    setInterval(() => refreshPendingCount().catch(() => {}), 120000);
+    setInterval(() => { if (!document.hidden) refreshPendingCount().catch(() => {}); }, 120000);
   }, 300);
 })();

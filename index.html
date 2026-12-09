@@ -6526,9 +6526,12 @@ async function sendResetOTP(userId,userName,userEmail){showConfirmDialog({icon:'
 function showResetOTPDialog(name,email,otp){const existing=document.getElementById('otp-dialog');if(existing)existing.remove();const d=document.createElement('div');d.id='otp-dialog';d.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,0.55);display:flex;align-items:center;justify-content:center;z-index:9999;backdrop-filter:blur(3px);';const subject=encodeURIComponent('KTLSALES — Your New One-Time Password');const body=encodeURIComponent('Hello '+name+',\n\nYour KTLSALES password has been reset.\n\nYour one-time password is: '+otp+'\n\nPlease log in and change this password immediately.\n\nKingdom Trading Ltd');d.innerHTML=`<div style="background:#fff;border-radius:16px;padding:28px 32px;max-width:400px;width:90%;box-shadow:0 12px 48px rgba(0,0,0,0.2);"><div style="font-size:30px;text-align:center;margin-bottom:8px;">✅</div><div style="font-size:16px;font-weight:700;text-align:center;margin-bottom:4px;">Password Reset</div><div style="font-size:12px;color:var(--txt3);text-align:center;margin-bottom:18px;">New OTP for <strong>${name}</strong></div><div style="background:var(--gold-light);border:1.5px dashed var(--gold-mid);border-radius:9px;padding:13px 15px;margin-bottom:14px;"><div style="font-size:10.5px;font-weight:600;color:var(--gold);margin-bottom:6px;">ONE-TIME PASSWORD</div><div style="font-size:22px;font-weight:700;letter-spacing:0.12em;color:var(--royal);font-family:'SF Mono','Courier New',monospace;">${otp}</div></div><a href="mailto:${email}?subject=${subject}&body=${body}" style="display:block;width:100%;padding:10px;border-radius:9px;background:var(--royal);color:#fff;border:none;cursor:pointer;font-size:13px;font-weight:600;margin-bottom:8px;text-align:center;text-decoration:none;box-sizing:border-box;">📧 Open Email to Send OTP</a><button onclick="navigator.clipboard.writeText('${otp}').then(()=>{this.textContent='✓ Copied!';this.style.background='#1D9E75';})" style="width:100%;padding:10px;border-radius:9px;background:var(--bg2);color:var(--txt);border:0.5px solid var(--brd2);cursor:pointer;font-size:13px;font-weight:500;margin-bottom:8px;">Copy OTP</button><button onclick="document.getElementById('otp-dialog').remove()" style="width:100%;padding:10px;border-radius:9px;background:transparent;border:0.5px solid var(--brd2);cursor:pointer;font-size:13px;color:var(--txt2);">Done</button></div>`;document.body.appendChild(d);d.addEventListener('click',(e)=>{if(e.target===d)d.remove();});}
 
 // ── BACKGROUND LOCATION BROADCASTER ──────────────────────────────────────────
-// Pushes every rep's live location to Supabase every 60 seconds,
-// regardless of which screen they are on. Starts after bootApp completes.
+// Pushes the person's live location every 5 minutes, only while they are clocked in and the
+// app is on screen (it used to be every 60 s all day — a steady load on the small database).
+// Also sends once when the app comes back on screen. Starts after bootApp completes.
 let _locBroadcastInterval = null;
+const LOC_EVERY_MS = 5 * 60 * 1000;
+let _lastLocPush = 0;
 
 async function _startLocationBroadcast() {
   // Only run for sales reps (and managers/admins who are also field staff)
@@ -6538,14 +6541,16 @@ async function _startLocationBroadcast() {
   // Push immediately once
   await _pushLiveLocation();
 
-  // Then push every 60 seconds
+  // Then push every 5 minutes
   _locBroadcastInterval = setInterval(async () => {
     await _pushLiveLocation();
-  }, 60000);
+  }, LOC_EVERY_MS);
 }
 
 async function _pushLiveLocation() {
   if (!currentUser?.id) return;
+  if (document.hidden) return;                                  // app in the background
+  if (!_attOpenRecord || _attOpenRecord.clock_out) return;      // only while clocked in
   try {
     // Don't start a second, competing GPS fetch here. _attGetLocation()
     // relies on shared status flags, and running it at the same time as
@@ -6554,6 +6559,7 @@ async function _pushLiveLocation() {
     // to the office fallback a few seconds after it first showed correctly.
     // Just re-broadcast whatever the foreground already confirmed as real.
     if (!_attCurrentLocation || !_attLocationIsReal) return;
+    _lastLocPush = Date.now();
     await sb.from('live_locations').upsert({
       employee_id:   currentUser.id,
       employee_name: currentUser.full_name || 'Unknown',
@@ -6572,6 +6578,10 @@ function _stopLocationBroadcast() {
     _locBroadcastInterval = null;
   }
 }
+// Coming back to the app: send the location straight away (at most once a minute)
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && _locBroadcastInterval && Date.now() - _lastLocPush > 60000) _pushLiveLocation();
+});
 // ─────────────────────────────────────────────────────────────────────────────
 
 window.addEventListener('resize',()=>{if(visibleClients.length>0){const isMob=window.innerWidth<=768;document.getElementById('sync-status').textContent=isMob?`${visibleClients.length} clients`:`${visibleClients.length} clients · ${allProducts.length} products`;}});
@@ -10104,11 +10114,12 @@ async function _initAttAdminMap(records) {
   const bounds = [];
 
   // ── LIVE locations from live_locations table ──
-  const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  // Phones send every 5 minutes, so show anyone heard from in the last 12
+  const liveSince = new Date(Date.now() - 12 * 60 * 1000).toISOString();
   const { data: liveData } = await sb.from('live_locations')
     .select('*')
     .in('employee_id', await countryUserIds())
-    .gte('updated_at', fiveMinutesAgo);
+    .gte('updated_at', liveSince);
 
   // ── Group employees by rounded position to detect overlaps ──
   const positionGroups = {}; // key: "lat,lng" → array of employees
@@ -10215,7 +10226,7 @@ async function _initAttAdminMap(records) {
   // Auto-refresh every 30 seconds
   clearInterval(window._attMapRefreshInterval);
   window._attMapRefreshInterval = setInterval(() => {
-    if (currentScreen === 'attendance' && !isSalesRep()) _initAttAdminMap([]);
+    if (currentScreen === 'attendance' && !isSalesRep() && !document.hidden) _initAttAdminMap([]);
   }, 30000);
 }
 

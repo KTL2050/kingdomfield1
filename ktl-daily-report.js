@@ -323,6 +323,6 @@
     try { await loadReviewers(); } catch (e) { console.warn('Daily reports not ready — has supabase/daily_reports.sql been run?', e?.message || e); }
     rebuildNav();
     refreshBadge().catch(() => {});
-    setInterval(() => refreshBadge().catch(() => {}), 120000);
+    setInterval(() => { if (!document.hidden) refreshBadge().catch(() => {}); }, 120000);
   }, 300);
 })();

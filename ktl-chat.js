@@ -11,7 +11,10 @@
      anyone to start a new chat.
    • Chat view: bubbles, sender names in the group chat, photos (thumbnail)
      and files (📎), "Seen" under your last private message once read.
-   • New messages and read receipts arrive instantly (Supabase Realtime).
+   • New messages and read receipts are checked for, not pushed live: every
+     20 s while a conversation is open, every 2 min for the unread badge, and
+     when the app comes back on screen. Nothing runs in the background.
+     (A live Realtime feed for everyone was the database's biggest load.)
 
    DATA MODEL (see supabase/chat_schema.sql)
    • chat_messages — one row per message ('all:UG' / 'all:KE' or 'dm:<id>:<id>')
@@ -198,6 +201,8 @@
     search: '',
     pendingFile: null,
     sending: false,
+    ready: false,         // set once the chat has loaded at start-up
+    newest: '',           // newest message time seen, so checks only ask for newer ones
     urlCache: new Map(),  // attachment_path -> signed url
     channel: null,
   };
@@ -246,6 +251,7 @@
       (data || []).forEach(r => chat.theirReads.set(r.conversation, r.last_read_at));
     }
     updateBadge();
+    [lastAll.data?.[0], dms.data?.[0]].forEach(m => { if (m && tsOf(m.created_at) > tsOf(chat.newest)) chat.newest = m.created_at; });
   }
 
   async function loadMessages(key, older = false) {
@@ -272,29 +278,46 @@
     await sb.from('chat_reads').upsert({ user_id: myId(), conversation: key, last_read_at: newest }, { onConflict: 'user_id,conversation' });
   }
 
-  // ── live updates ──────────────────────────────────────────────────────
-  function subscribe() {
-    if (chat.channel || !sb.channel) return;
-    const id = myId();
-    const onMsg = payload => receive(payload.new);
-    chat.channel = sb.channel('ktl-chat-' + id)
-      // filtered server-side: group chat, messages to me, and my own (other devices)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `conversation=eq.${ALL}` }, onMsg)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `recipient_id=eq.${id}` }, onMsg)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `sender_id=eq.${id}` }, onMsg)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_reads' }, payload => {
-        const r = payload.new;
-        if (!r || !r.conversation || String(r.user_id) === id || !chat.convs.has(r.conversation)) return;
-        chat.theirReads.set(r.conversation, r.last_read_at);
-        if (chat.open && chat.view === 'conv' && chat.current === r.conversation) renderConv(false);
-      })
-      .subscribe();
+  // ── checking for new messages (replaces the live connection) ──────────
+  const POLL_CONV_MS = 20000, POLL_BADGE_MS = 120000;
+  let lastBadgeCheck = Date.now();
+  // Open conversation: anything newer than what's on screen, and the other person's "Seen"
+  async function pollOpenConv() {
+    const key = chat.current, list = chat.msgs.get(key) || [];
+    const newest = list.length ? list[list.length - 1].created_at : null;
+    let q = sb.from('chat_messages').select('*').eq('conversation', key).order('created_at', { ascending: true }).limit(CFG.pageSize);
+    if (newest) q = q.gt('created_at', newest);
+    const { data } = await q;
+    (data || []).forEach(receive);
+    if (key !== ALL) {
+      const { data: r } = await sb.from('chat_reads').select('last_read_at').eq('conversation', key).neq('user_id', myId()).maybeSingle();
+      if (r && r.last_read_at !== chat.theirReads.get(key)) { chat.theirReads.set(key, r.last_read_at); if (chat.current === key) renderConv(false); }
+    }
   }
+  // Unread badge: only messages newer than the newest one already seen (two small queries)
+  async function pollNew() {
+    if (!chat.newest) return loadOverview();
+    const id = myId();
+    const [grp, dm] = await Promise.all([
+      sb.from('chat_messages').select('*').eq('conversation', ALL).gt('created_at', chat.newest).order('created_at', { ascending: true }).limit(100),
+      sb.from('chat_messages').select('*').or(`sender_id.eq.${id},recipient_id.eq.${id}`).neq('conversation', ALL)
+        .gt('created_at', chat.newest).order('created_at', { ascending: true }).limit(100),
+    ]);
+    [...(grp.data || []), ...(dm.data || [])].sort((a, b) => tsOf(a.created_at) - tsOf(b.created_at)).forEach(receive);
+  }
+  setInterval(async () => {
+    if (!chat.ready || !me() || document.hidden) return;        // not loaded yet, or app in the background
+    try {
+      if (chat.open && chat.view === 'conv' && chat.current) await pollOpenConv();
+      if (Date.now() - lastBadgeCheck >= POLL_BADGE_MS) { lastBadgeCheck = Date.now(); await pollNew(); }
+    } catch (e) { /* try again next round */ }
+  }, POLL_CONV_MS);
 
   function receive(m) {
     if (!m || !m.conversation) return;
     const id = myId();
     if (m.conversation !== ALL && String(m.sender_id) !== id && String(m.recipient_id) !== id) return;
+    if (tsOf(m.created_at) > tsOf(chat.newest)) chat.newest = m.created_at;
     const list = chat.msgs.get(m.conversation);
     if (list && list.some(x => x.id === m.id)) return;          // already have it (our own send)
     if (list) list.push(m);
@@ -589,7 +612,7 @@
     try {
       await loadUsers();
       await loadOverview();
-      subscribe();
+      chat.ready = true;
     } catch (e) {
       console.warn('Chat not ready — has supabase/chat_schema.sql been run?', e?.message || e);
     }
