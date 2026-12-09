@@ -4641,8 +4641,8 @@ async function openAdminMissedListing() {
     <div style="font-size:16px;font-weight:700;margin-bottom:4px;">➕ Add missed listing</div>
     <div style="font-size:12px;color:var(--txt3);margin-bottom:14px;">For a rep who couldn't list in time (e.g. system down). Saved under the rep's name; the Wallet still only pays for SKUs the store actually bought on or after the listing date.</div>
     <div class="fgrid">
-      <div class="fg"><label class="flbl">Sales rep</label><select class="fin" id="aml-rep"><option value="">— Select rep —</option>${(reps||[]).map(r => `<option value="${r.id}">${_xEsc(r.full_name)}</option>`).join('')}</select></div>
-      <div class="fg"><label class="flbl">Store</label><select class="fin" id="aml-store" onchange="_amlReset()"><option value="">— Select store —</option>${allClients.map(c => `<option value="${c.id}">${_xEsc(c.name)}</option>`).join('')}</select></div>
+      <div class="fg"><label class="flbl">Sales rep</label><select class="fin" id="aml-rep" onchange="_amlRepStores()"><option value="">— Select rep —</option>${(reps||[]).map(r => `<option value="${r.id}">${_xEsc(r.full_name)}</option>`).join('')}</select></div>
+      <div class="fg"><label class="flbl">Store</label><select class="fin" id="aml-store" onchange="_amlReset()" disabled><option value="">— Pick the rep first —</option></select></div>
       <div class="fg"><label class="flbl">Listing date (up to ${ADMIN_LISTING_MAX_DAYS} days back)</label><input type="date" class="fin" id="aml-date" min="${_amlDay(min)}" max="${_amlDay(today)}" value="${_amlDay(today)}"/></div>
     </div>
     <div class="fg"><label class="flbl">SKUs — one per line, or separated by commas</label><textarea class="fin" id="aml-skus" rows="4" oninput="_amlReset()" style="resize:vertical;font-family:'SF Mono','Courier New',monospace;"></textarea></div>
@@ -4656,6 +4656,22 @@ async function openAdminMissedListing() {
   document.body.appendChild(d);
 }
 function _amlReset() { _amlPreview = null; const s = document.getElementById('aml-save'); if (s) s.disabled = true; const p = document.getElementById('aml-preview'); if (p) p.innerHTML = ''; }
+// Only the stores assigned to the chosen rep (the same stores they see when listing)
+async function _amlRepStores() {
+  _amlReset();
+  const repId = document.getElementById('aml-rep').value, sel = document.getElementById('aml-store');
+  if (!repId) { sel.innerHTML = '<option value="">— Pick the rep first —</option>'; sel.disabled = true; return; }
+  sel.innerHTML = '<option value="">Loading…</option>'; sel.disabled = true;
+  const { data } = await sb.from('client_assignments').select('client_id').eq('user_id', repId);
+  const ids = [...new Set((data || []).map(a => String(a.client_id)))];
+  // read fresh (not the list kept on this phone), so a store added elsewhere today still shows
+  let stores = [];
+  if (ids.length) { const { data: cs } = await sb.from('clients').select('id,name').in('id', ids).eq('status', 'active').order('name'); stores = cs || []; }
+  sel.innerHTML = stores.length
+    ? '<option value="">— Select store —</option>' + stores.map(c => `<option value="${c.id}">${_xEsc(c.name)}</option>`).join('')
+    : '<option value="">This rep has no assigned stores</option>';
+  sel.disabled = !stores.length;
+}
 async function amlPreview() {
   const err = document.getElementById('aml-err'); err.innerHTML = ''; _amlReset();
   const storeId = document.getElementById('aml-store').value;
@@ -4703,10 +4719,12 @@ async function amlSave() {
   const today = new Date(), min = _amlDay(new Date(today.getFullYear(), today.getMonth(), today.getDate() - ADMIN_LISTING_MAX_DAYS));
   if (!p || p.storeId !== storeId) { err.innerHTML = _amlErr('Click "Check SKUs" again — the store or SKUs changed.'); return; }
   if (!repId) { err.innerHTML = _amlErr('Pick the sales rep.'); return; }
+  if (!storeId || ![...document.getElementById('aml-store').options].some(o => o.value === storeId)) { err.innerHTML = _amlErr("Pick one of this rep's stores."); return; }
   if (!date || date < min || date > _amlDay(today)) { err.innerHTML = _amlErr(`The listing date must be within the last ${ADMIN_LISTING_MAX_DAYS} days.`); return; }
   if (!reason) { err.innerHTML = _amlErr('Write the reason for adding this listing.'); return; }
   const ok = p.rows.filter(r => r.status === 'ok');
-  const client = allClients.find(c => String(c.id) === String(storeId));
+  const storeSel = document.getElementById('aml-store');
+  const client = { name: storeSel.options[storeSel.selectedIndex]?.text || '' };
   const btn = document.getElementById('aml-save'); btn.disabled = true; btn.textContent = 'Saving…';
   const ref = 'LST-' + Date.now().toString().slice(-6);
   const { data: order, error } = await sb.from('orders').insert({
